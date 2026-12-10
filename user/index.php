@@ -1,340 +1,409 @@
 <?php
-/**
- * @file user/index.php
- * @brief Kullanıcı paneli ana sayfası.
- * Bu sayfa kullanıcılara diğer kullanıcıları listeleme ve gelen mesajlarını görüntüleme imkanı sunar.
- */
+declare(strict_types=1);
 
-session_start(); // PHP oturumunu başlat
+require_once __DIR__ . '/../includes/bootstrap.php';
+require_once __DIR__ . '/../includes/layout.php';
 
-require_once '../config.php'; // Veritabanı bağlantı ayarlarını içeren dosyayı dahil et
+require_user('../');
 
-// Kullanıcı kontrolü: Kullanıcı oturum açmamışsa veya yönetici ise, ana giriş sayfasına yönlendir.
-if(!isset($_SESSION['user_id']) || $_SESSION['is_admin']) {
-    header("Location: ../index.php"); // Ana giriş sayfasına yönlendir
-    exit(); // Betiğin çalışmasını durdur
+$currentUserId = (int)$_SESSION['user_id'];
+
+// Oturumdaki kullanıcının hâlâ aktif olduğunu doğrula
+$meStmt = $db->prepare('SELECT id, name, surname FROM users WHERE id = ? AND is_admin = 0 LIMIT 1');
+$meStmt->execute([$currentUserId]);
+$currentUser = $meStmt->fetch();
+if (!$currentUser) {
+    session_destroy();
+    redirect('../index.php');
 }
 
-// Tüm kullanıcıları getir (mevcut kullanıcı hariç ve sadece normal kullanıcıları)
-$stmt = $db->prepare("SELECT * FROM users WHERE id != ? AND is_admin = 0");
-$stmt->execute([$_SESSION['user_id']]); // Mevcut kullanıcı ID'sini parametre olarak bağla
-$users = $stmt->fetchAll(); // Sorgu sonucunu al
+// POST İşlemleri (PRG + CSRF)
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!verify_csrf()) {
+        set_flash('error', 'Güvenlik doğrulaması başarısız. Lütfen tekrar deneyin.');
+        redirect('index.php');
+    }
 
-// Gelen mesajları getir (mevcut kullanıcıya ait olanları, gönderen bilgisiyle birlikte)
-$stmt = $db->prepare("
-    SELECT m.*, s.name as sender_name, s.surname as sender_surname
-    FROM messages m
-    JOIN users s ON m.sender_id = s.id
-    WHERE m.receiver_id = ?
-    ORDER BY m.created_at DESC
-");
-$stmt->execute([$_SESSION['user_id']]); // Mevcut kullanıcı ID'sini parametre olarak bağla
-$messages = $stmt->fetchAll(); // Sorgu sonucunu al
+    $action = (string)($_POST['action'] ?? '');
+
+    if ($action === 'send_message') {
+        $receiverId = (int)($_POST['receiver_id'] ?? 0);
+        $message = trim((string)($_POST['message'] ?? ''));
+
+        if ($receiverId <= 0 || $receiverId === $currentUserId) {
+            set_flash('error', 'Geçersiz alıcı seçimi.');
+            redirect('index.php');
+        }
+
+        $checkStmt = $db->prepare('SELECT id FROM users WHERE id = ? AND is_admin = 0 LIMIT 1');
+        $checkStmt->execute([$receiverId]);
+        if (!$checkStmt->fetch()) {
+            set_flash('error', 'Alıcı bulunamadı.');
+            redirect('index.php');
+        }
+
+        if ($message === '') {
+            set_flash('error', 'Mesaj içeriği boş olamaz.');
+            redirect('index.php?to=' . $receiverId);
+        }
+
+        if (mb_strlen($message, 'UTF-8') > APP_MAX_MESSAGE_LENGTH) {
+            set_flash('error', sprintf('Mesaj en fazla %d karakter olabilir.', APP_MAX_MESSAGE_LENGTH));
+            redirect('index.php?to=' . $receiverId);
+        }
+
+        $insertStmt = $db->prepare('INSERT INTO messages (sender_id, receiver_id, message) VALUES (?, ?, ?)');
+        $insertStmt->execute([$currentUserId, $receiverId, $message]);
+
+        set_flash('success', 'Gizli mesajınız başarıyla gönderildi.');
+        redirect('index.php?to=' . $receiverId);
+    }
+
+    if ($action === 'delete_received') {
+        $messageId = (int)($_POST['message_id'] ?? 0);
+        if ($messageId > 0) {
+            $stmt = $db->prepare('UPDATE messages SET deleted_by_receiver = 1 WHERE id = ? AND receiver_id = ?');
+            $stmt->execute([$messageId, $currentUserId]);
+            set_flash('info', 'Mesaj gelen kutunuzdan kaldırıldı.');
+        }
+        redirect('index.php');
+    }
+
+    if ($action === 'delete_sent') {
+        $messageId = (int)($_POST['message_id'] ?? 0);
+        $toId = (int)($_POST['to'] ?? 0);
+        if ($messageId > 0) {
+            $stmt = $db->prepare('UPDATE messages SET deleted_by_sender = 1 WHERE id = ? AND sender_id = ?');
+            $stmt->execute([$messageId, $currentUserId]);
+            set_flash('info', 'Gönderilen mesaj listenizden kaldırıldı.');
+        }
+        redirect($toId > 0 ? 'index.php?to=' . $toId : 'index.php');
+    }
+
+    redirect('index.php');
+}
+
+// Kişi listesi (kendisi ve adminler hariç) + her kişiye gönderilmiş mesaj sayısı
+$peopleStmt = $db->prepare('
+    SELECT u.id, u.name, u.surname,
+           COUNT(m.id) AS sent_count
+    FROM users u
+    LEFT JOIN messages m
+        ON m.receiver_id = u.id
+       AND m.sender_id = ?
+       AND m.deleted_by_sender = 0
+    WHERE u.id != ? AND u.is_admin = 0
+    GROUP BY u.id, u.name, u.surname
+    ORDER BY u.name ASC, u.surname ASC
+');
+$peopleStmt->execute([$currentUserId, $currentUserId]);
+$people = $peopleStmt->fetchAll();
+
+// Seçili kişi kontrolü
+$selectedUserId = isset($_GET['to']) ? (int)$_GET['to'] : 0;
+$selectedUser = null;
+
+if ($selectedUserId > 0) {
+    foreach ($people as $person) {
+        if ((int)$person['id'] === $selectedUserId) {
+            $selectedUser = $person;
+            break;
+        }
+    }
+    if ($selectedUser === null) {
+        redirect('index.php');
+    }
+}
+
+// Okunmamış mesaj sayısı
+$unreadStmt = $db->prepare('SELECT COUNT(*) FROM messages WHERE receiver_id = ? AND is_read = 0 AND deleted_by_receiver = 0');
+$unreadStmt->execute([$currentUserId]);
+$unreadCount = (int)$unreadStmt->fetchColumn();
+
+$inboxMessages = [];
+$sentMessages = [];
+
+if ($selectedUser === null) {
+    // Gelen kutusu: gönderen bilgisi hiç sorgulanmaz, tamamen anonim
+    $inboxStmt = $db->prepare('
+        SELECT id, message, is_read, created_at
+        FROM messages
+        WHERE receiver_id = ? AND deleted_by_receiver = 0
+        ORDER BY created_at DESC
+    ');
+    $inboxStmt->execute([$currentUserId]);
+    $inboxMessages = $inboxStmt->fetchAll();
+
+    if ($unreadCount > 0) {
+        $markStmt = $db->prepare('UPDATE messages SET is_read = 1 WHERE receiver_id = ? AND is_read = 0 AND deleted_by_receiver = 0');
+        $markStmt->execute([$currentUserId]);
+    }
+} else {
+    // Seçili kişiye sadece benim gönderdiğim mesajlar
+    $sentStmt = $db->prepare('
+        SELECT id, message, created_at
+        FROM messages
+        WHERE sender_id = ? AND receiver_id = ? AND deleted_by_sender = 0
+        ORDER BY created_at DESC
+    ');
+    $sentStmt->execute([$currentUserId, $selectedUserId]);
+    $sentMessages = $sentStmt->fetchAll();
+}
+
+$pageTitle = $selectedUser
+    ? format_full_name($selectedUser['name'], $selectedUser['surname'])
+    : 'Gelen Kutusu';
+
+render_head($pageTitle, '../');
+render_flashes();
 ?>
-<!DOCTYPE html>
-<html lang="tr">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Kullanıcı Paneli - Benle Kal</title>
-    <!-- Bootstrap CSS CDN -->
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <!-- Özel CSS stilleri -->
-    <style>
-/* Geniş CSS stilleri burada yer alıyor, her sayfada tekrar eden stiller */
-/* Bu CSS, uygulamanın genel görünümünü ve hissini tanımlar. */
-/* Navbar, kartlar, butonlar, form elemanları, listeler, başlıklar ve scrollbar stilleri gibi öğeleri içerir. */
-/* Tema: Koyu arka plan, gradient vurgular, glassmorphism etkisi */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
 
-body {
-    min-height: 100vh;
-    background: linear-gradient(120deg, #0a0a13 0%, #181824 100%);
-    font-family: 'Inter', Arial, sans-serif;
-    color: #f8fafc;
-}
+<header class="topbar">
+    <div class="topbar-left">
+        <button type="button" class="btn btn-ghost btn-icon mobile-menu-btn" data-sidebar-toggle aria-label="Menüyü aç">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <line x1="3" y1="6" x2="21" y2="6"></line>
+                <line x1="3" y1="12" x2="21" y2="12"></line>
+                <line x1="3" y1="18" x2="21" y2="18"></line>
+            </svg>
+        </button>
+        <a href="index.php" class="topbar-brand">
+            <span class="topbar-brand-dot" aria-hidden="true"></span>
+            <span><?= e(APP_NAME) ?></span>
+        </a>
+    </div>
 
-.navbar {
-    background: linear-gradient(90deg, #2563eb 0%, #fc575e 100%);
-    box-shadow: 0 2px 12px rgba(44,62,80,0.13);
-    border-bottom: none;
-    padding: 0.7rem 0;
-}
+    <div class="topbar-right">
+        <span class="topbar-user"><?= e(format_full_name($currentUser['name'], $currentUser['surname'])) ?></span>
+        <form method="POST" action="../logout.php">
+            <?= csrf_field() ?>
+            <button type="submit" class="btn btn-ghost btn-sm">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                    <polyline points="16 17 21 12 16 7"></polyline>
+                    <line x1="21" y1="12" x2="9" y2="12"></line>
+                </svg>
+                <span>Çıkış</span>
+            </button>
+        </form>
+    </div>
+</header>
 
-.navbar-brand {
-    font-weight: bold;
-    font-size: 1.7rem;
-    background: linear-gradient(90deg, #f7b42c 0%, #fc575e 100%);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-    text-fill-color: transparent;
-    letter-spacing: 2px;
-    text-shadow: 0 2px 8px rgba(252,87,94,0.15);
-}
+<div class="sidebar-overlay" data-sidebar-overlay></div>
 
-.navbar .btn {
-    margin-left: 0.5rem;
-    font-weight: 600;
-    letter-spacing: 1px;
-}
+<div class="workspace">
+    <aside class="sidebar" data-sidebar>
+        <div class="sidebar-section">
+            <a href="index.php" class="sidebar-nav-item <?= $selectedUser === null ? 'active' : '' ?>">
+                <span class="sidebar-nav-main">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline>
+                        <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"></path>
+                    </svg>
+                    <span>Gelen Kutusu</span>
+                </span>
+                <?php if ($unreadCount > 0): ?>
+                    <span class="badge badge-accent"><?= $unreadCount ?></span>
+                <?php endif; ?>
+            </a>
+        </div>
 
-/* Glassmorphism Card */
-.card {
-    background: rgba(20, 22, 34, 0.98);
-    border-radius: 22px;
-    box-shadow: 0 0 12px 1px #fff3, 0 0 24px 0 #00f6ff22;
-    border: 1.5px solid #fff3;
-    margin-bottom: 2rem;
-    overflow: hidden;
-    transition: box-shadow 0.3s, border 0.3s;
-}
-.card:hover {
-    box-shadow: 0 0 18px 3px #00f6ff55, 0 0 32px 0 #fff2;
-    border: 1.5px solid #00f6ff88;
-}
-
-.card-header {
-    background: none;
-    border-bottom: 1.5px solid #fff2;
-    font-weight: 700;
-    font-size: 1.18rem;
-    letter-spacing: 0.5px;
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    justify-content: flex-start;
-    text-align: left;
-    color: #fff;
-    text-shadow: 0 0 4px #fff2, 0 0 8px #00f6ff33;
-}
-.card-header::before {
-    content: '';
-    display: inline-block;
-    width: 10px;
-    height: 30px;
-    border-radius: 8px;
-    background: linear-gradient(180deg, #00f6ff 0%, #7f5af0 100%);
-    box-shadow: 0 0 6px 1px #00f6ff55;
-    margin-right: 12px;
-}
-
-.card-body {
-    background: none;
-    border-radius: 0 0 22px 22px;
-}
-
-.btn-primary {
-    background: linear-gradient(90deg, #00f6ff 0%, #7f5af0 100%);
-    border: none;
-    border-radius: 12px;
-    font-weight: 700;
-    font-size: 1.08rem;
-    color: #fff;
-    box-shadow: 0 0 6px 1px #00f6ff55;
-    transition: background 0.2s, box-shadow 0.2s;
-    text-shadow: 0 0 4px #fff2, 0 0 8px #00f6ff33;
-}
-.btn-primary:hover {
-    background: linear-gradient(90deg, #7f5af0 0%, #00f6ff 100%);
-    color: #fff;
-    box-shadow: 0 0 12px 2px #7f5af088;
-}
-
-.btn-danger {
-    border-radius: 12px;
-    background: linear-gradient(90deg, #ff3c6a 0%, #ffb86c 100%);
-    border: none;
-    font-weight: 700;
-    color: #fff;
-    box-shadow: 0 0 6px 1px #ff3c6a55;
-    text-shadow: 0 0 4px #fff2, 0 0 8px #ff3c6a33;
-}
-.btn-danger:hover {
-    background: linear-gradient(90deg, #ffb86c 0%, #ff3c6a 100%);
-    color: #fff;
-    box-shadow: 0 0 12px 2px #ff3c6a88;
-}
-
-.btn-warning {
-    border-radius: 12px;
-    background: linear-gradient(90deg, #ffe066 0%, #ff3c6a 100%);
-    border: none;
-    font-weight: 700;
-    color: #222;
-    box-shadow: 0 0 6px 1px #ffe06655;
-    text-shadow: 0 0 4px #fff2, 0 0 8px #ffe06633;
-}
-.btn-warning:hover {
-    background: linear-gradient(90deg, #ff3c6a 0%, #ffe066 100%);
-    color: #fff;
-    box-shadow: 0 0 12px 2px #ffe06688;
-}
-
-.btn-secondary {
-    border-radius: 12px;
-    background: linear-gradient(90deg, #232946 0%, #00f6ff 100%);
-    border: none;
-    font-weight: 700;
-    color: #fff;
-    box-shadow: 0 0 6px 1px #00f6ff55;
-    text-shadow: 0 0 4px #fff2, 0 0 8px #00f6ff33;
-}
-.btn-secondary:hover {
-    background: linear-gradient(90deg, #00f6ff 0%, #232946 100%);
-    color: #fff;
-    box-shadow: 0 0 12px 2px #00f6ff88;
-}
-
-.form-control, textarea {
-    border-radius: 12px;
-    border: 1.5px solid #fff3;
-    box-shadow: 0 0 4px 1px #fff2;
-    font-size: 1.05rem;
-    background: rgba(20,22,34,0.98);
-    color: #fff;
-    transition: border 0.2s, box-shadow 0.2s;
-}
-.form-control:focus, textarea:focus {
-    border-color: #00f6ff88;
-    outline: none;
-    background: rgba(20,22,34,1);
-    color: #fff;
-    box-shadow: 0 0 8px 2px #00f6ff55;
-}
-
-.list-group-item {
-    border: none;
-    border-radius: 12px !important;
-    margin-bottom: 0.5rem;
-    background: rgba(20,22,34,0.98);
-    transition: background 0.2s, box-shadow 0.2s;
-    font-weight: 600;
-    color: #fff;
-    box-shadow: 0 0 4px 1px #fff2;
-}
-.list-group-item:hover, .list-group-item.active {
-    background: linear-gradient(90deg, #00f6ff 0%, #7f5af0 100%);
-    color: #181824;
-    box-shadow: 0 0 8px 2px #00f6ff55;
-}
-
-.main-title {
-    font-size: 2.5rem;
-    font-weight: 800;
-    background: linear-gradient(90deg, #fff 0%, #00f6ff 100%);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    background-clip: text;
-    text-fill-color: transparent;
-    margin-bottom: 0.2rem;
-    letter-spacing: 1.5px;
-    text-shadow: 0 0 8px #fff2, 0 0 16px #00f6ff33;
-}
-.sub-title {
-    font-size: 1.2rem;
-    color: #fff;
-    margin-bottom: 1.5rem;
-    text-shadow: 0 0 4px #fff2, 0 0 8px #00f6ff33;
-}
-
-.card .card-subtitle {
-    color: #00f6ff !important;
-    font-weight: 700;
-    text-shadow: 0 0 4px #fff2, 0 0 8px #00f6ff33;
-}
-
-::-webkit-scrollbar {
-    width: 8px;
-    background: #181824;
-}
-::-webkit-scrollbar-thumb {
-    background: #fff;
-    border-radius: 8px;
-    box-shadow: 0 0 4px 1px #fff2;
-}
-
-@media (max-width: 991px) {
-    .main-title { font-size: 2rem; }
-    .sub-title { font-size: 1.1rem; }
-    .card-header::before { height: 18px; }
-}
-
-.card, .card-body, .list-group, .list-group-item, form, .form-label, .form-control, textarea {
-    text-align: left !important;
-}
-
-.card table, .card th, .card td {
-    color: #f8fafc !important;
-}
-
-.card th {
-    color: #fff !important;
-    opacity: 0.8;
-}
-</style>
-</head>
-<body class="bg-light">
-    <div class="container mt-4">
-
-        <div class="row">
-            <div class="col-md-12 mb-4">
-                <div class="card">
-                    <div class="card-header d-flex justify-content-between align-items-center">
-                        <h3>Benle Kal - Hoş Geldin, <?php echo htmlspecialchars(ucwords(strtolower($_SESSION['name']))); ?></h3>
-                        <!-- Çıkış Yap butonu: Oturumu sonlandırır ve ana giriş sayfasına yönlendirir -->
-                        <a href="../logout.php" class="btn btn-danger">Çıkış Yap</a>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Kullanıcı Listesi Kartı -->
-            <div class="col-md-4">
-                <div class="card">
-                    <div class="card-header">
-                        <h4>Kullanıcılar</h4>
-                    </div>
-                    <div class="card-body">
-                        <div class="list-group">
-                            <?php foreach($users as $user): ?>
-                            <!-- Her bir kullanıcı için mesaj gönderme bağlantısı -->
-                            <a href="message.php?user=<?php echo $user['id']; ?>" class="list-group-item list-group-item-action">
-                                <?php echo htmlspecialchars(ucwords(strtolower($user['name'] . ' ' . $user['surname']))); ?>
-                            </a>
-                            <?php endforeach; ?>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            
-            <!-- Gelen Mesajlar Kartı -->
-            <div class="col-md-8">
-                <div class="card">
-                    <div class="card-header">
-                        <h4>Gelen Mesajlar</h4>
-                    </div>
-                    <div class="card-body">
-                        <?php if(empty($messages)): ?>
-                            <!-- Mesaj yoksa bilgi mesajı -->
-                            <p class="text-muted">Henüz mesajınız bulunmuyor.</p>
-                        <?php else: ?>
-                            <?php foreach($messages as $message): ?>
-                            <!-- Her bir gelen mesaj için kart -->
-                            <div class="card mb-3">
-                                <div class="card-body">
-                                    <h6 class="card-subtitle mb-2 text-muted">Anonim</h6>
-                                    <p class="card-text"><?php echo htmlspecialchars($message['message']); ?></p>
-                                    <small class="text-muted"><?php echo date('d.m.Y H:i', strtotime($message['created_at'])); ?></small>
-                                </div>
-                            </div>
-                            <?php endforeach; ?>
-                        <?php endif; ?>
-                    </div>
-                </div>
+        <div class="sidebar-section">
+            <div class="sidebar-label">Kişiler (<?= count($people) ?>)</div>
+            <div class="sidebar-search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input type="search" class="input" placeholder="Kişi ara..." data-person-filter autocomplete="off">
             </div>
         </div>
-    </div>
-    <!-- Bootstrap JS CDN -->
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
-</body>
-</html> 
+
+        <nav class="sidebar-list" aria-label="Kişiler">
+            <?php if (empty($people)): ?>
+                <div class="sidebar-empty">Henüz başka kullanıcı eklenmemiş.</div>
+            <?php else: ?>
+                <?php foreach ($people as $person):
+                    $fullName = format_full_name($person['name'], $person['surname']);
+                    $isActive = $selectedUser !== null && (int)$selectedUser['id'] === (int)$person['id'];
+                ?>
+                    <a
+                        href="index.php?to=<?= (int)$person['id'] ?>"
+                        class="person-item <?= $isActive ? 'active' : '' ?>"
+                        data-person-item
+                        data-person-name="<?= e($fullName) ?>"
+                    >
+                        <span class="person-info">
+                            <span class="avatar avatar-sm <?= $isActive ? 'avatar-accent' : '' ?>"><?= e(name_initials($person['name'], $person['surname'])) ?></span>
+                            <span class="person-name"><?= e($fullName) ?></span>
+                        </span>
+                        <?php if ((int)$person['sent_count'] > 0): ?>
+                            <span class="person-count" title="Gönderdiğin mesaj sayısı"><?= (int)$person['sent_count'] ?></span>
+                        <?php endif; ?>
+                    </a>
+                <?php endforeach; ?>
+                <div class="sidebar-empty" data-person-empty style="display:none;">Eşleşen kişi bulunamadı.</div>
+            <?php endif; ?>
+        </nav>
+    </aside>
+
+    <main class="main-pane">
+        <?php if ($selectedUser === null): ?>
+            <div class="pane-header">
+                <div class="pane-title-group">
+                    <div>
+                        <h1 class="pane-title">Gelen Kutusu</h1>
+                        <p class="pane-subtitle">Sana gönderilen tüm mesajlar anonim olarak listelenir.</p>
+                    </div>
+                </div>
+                <span class="badge"><?= count($inboxMessages) ?> mesaj</span>
+            </div>
+
+            <?php if (empty($inboxMessages)): ?>
+                <div class="empty-state">
+                    <div class="empty-state-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+                            <polyline points="22,6 12,13 2,6"></polyline>
+                        </svg>
+                    </div>
+                    <h3>Henüz gizli mesajın yok</h3>
+                    <p>Yeni mesajlar geldiğinde burada görünecek. Soldaki listeden bir kişiyi seçip ilk gizli mesajı sen gönderebilirsin.</p>
+                </div>
+            <?php else: ?>
+                <div class="message-list">
+                    <?php foreach ($inboxMessages as $msg):
+                        $isUnread = ((int)$msg['is_read'] === 0);
+                    ?>
+                        <article class="message-card <?= $isUnread ? 'is-unread' : '' ?>">
+                            <div class="message-meta">
+                                <span class="message-sender">
+                                    <?php if ($isUnread): ?>
+                                        <span class="unread-dot" aria-label="Yeni mesaj"></span>
+                                    <?php endif; ?>
+                                    <span>Anonim</span>
+                                    <?php if ($isUnread): ?>
+                                        <span class="badge badge-accent">Yeni</span>
+                                    <?php endif; ?>
+                                </span>
+
+                                <div class="message-meta-right">
+                                    <time class="message-time" datetime="<?= e($msg['created_at']) ?>"><?= e(format_timestamp($msg['created_at'])) ?></time>
+                                    <form method="POST" data-confirm="Bu mesajı gelen kutunuzdan kaldırmak istiyor musunuz?">
+                                        <?= csrf_field() ?>
+                                        <input type="hidden" name="action" value="delete_received">
+                                        <input type="hidden" name="message_id" value="<?= (int)$msg['id'] ?>">
+                                        <button type="submit" class="btn btn-danger-ghost btn-icon" title="Gelen kutumdan kaldır" aria-label="Mesajı kaldır">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                                <polyline points="3 6 5 6 21 6"></polyline>
+                                                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                                                <path d="M10 11v6"></path>
+                                                <path d="M14 11v6"></path>
+                                            </svg>
+                                        </button>
+                                    </form>
+                                </div>
+                            </div>
+                            <p class="message-body"><?= e($msg['message']) ?></p>
+                        </article>
+                    <?php endforeach; ?>
+                </div>
+            <?php endif; ?>
+
+        <?php else:
+            $targetName = format_full_name($selectedUser['name'], $selectedUser['surname']);
+        ?>
+            <div class="pane-header">
+                <div class="pane-title-group">
+                    <span class="avatar avatar-accent"><?= e(name_initials($selectedUser['name'], $selectedUser['surname'])) ?></span>
+                    <div>
+                        <h1 class="pane-title"><?= e($targetName) ?></h1>
+                        <p class="pane-subtitle">Gönderdiğin mesajlar alıcıya tamamen anonim olarak ulaşır.</p>
+                    </div>
+                </div>
+                <a href="index.php" class="btn btn-secondary btn-sm">Gelen Kutusu</a>
+            </div>
+
+            <section class="composer-card" aria-label="Yeni gizli mesaj">
+                <form method="POST">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="action" value="send_message">
+                    <input type="hidden" name="receiver_id" value="<?= (int)$selectedUser['id'] ?>">
+                    <div class="field">
+                        <label class="field-label" for="messageInput">
+                            <span>Gizli Mesajın</span>
+                            <span id="charCounter" class="char-counter">0 / <?= APP_MAX_MESSAGE_LENGTH ?></span>
+                        </label>
+                        <textarea
+                            id="messageInput"
+                            name="message"
+                            class="textarea"
+                            maxlength="<?= APP_MAX_MESSAGE_LENGTH ?>"
+                            data-char-target="charCounter"
+                            placeholder="<?= e($targetName) ?> kişisine anonim bir mesaj yaz..."
+                            required
+                        ></textarea>
+                    </div>
+                    <div class="composer-footer">
+                        <span class="composer-hint">Ctrl + Enter ile hızlı gönder</span>
+                        <button type="submit" class="btn btn-primary">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                <line x1="22" y1="2" x2="11" y2="13"></line>
+                                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                            </svg>
+                            <span>Gizli Gönder</span>
+                        </button>
+                    </div>
+                </form>
+            </section>
+
+            <h2 class="section-heading">
+                <span>Ona Gönderdiklerin</span>
+                <span><?= count($sentMessages) ?></span>
+            </h2>
+
+            <?php if (empty($sentMessages)): ?>
+                <div class="empty-state">
+                    <div class="empty-state-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                        </svg>
+                    </div>
+                    <h3>Henüz mesaj göndermedin</h3>
+                    <p><?= e($targetName) ?> kişisine gönderdiğin mesajlar burada sadece sana özel olarak listelenir.</p>
+                </div>
+            <?php else: ?>
+                <div class="message-list">
+                    <?php foreach ($sentMessages as $msg): ?>
+                        <article class="message-card">
+                            <div class="message-meta">
+                                <span class="message-sender">Sen (Anonim olarak iletildi)</span>
+                                <div class="message-meta-right">
+                                    <time class="message-time" datetime="<?= e($msg['created_at']) ?>"><?= e(format_timestamp($msg['created_at'])) ?></time>
+                                    <form method="POST" data-confirm="Bu mesajı kendi gönderilen listenizden kaldırmak istiyor musunuz?">
+                                        <?= csrf_field() ?>
+                                        <input type="hidden" name="action" value="delete_sent">
+                                        <input type="hidden" name="message_id" value="<?= (int)$msg['id'] ?>">
+                                        <input type="hidden" name="to" value="<?= (int)$selectedUser['id'] ?>">
+                                        <button type="submit" class="btn btn-danger-ghost btn-icon" title="Listemden kaldır" aria-label="Mesajı kaldır">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                                <polyline points="3 6 5 6 21 6"></polyline>
+                                                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+                                                <path d="M10 11v6"></path>
+                                                <path d="M14 11v6"></path>
+                                            </svg>
+                                        </button>
+                                    </form>
+                                </div>
+                            </div>
+                            <p class="message-body"><?= e($msg['message']) ?></p>
+                        </article>
+                    <?php endforeach; ?>
+                </div>
+            <?php endif; ?>
+        <?php endif; ?>
+    </main>
+</div>
+
+<?php
+render_footer('../');

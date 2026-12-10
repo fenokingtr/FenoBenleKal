@@ -1,82 +1,60 @@
-# Benle Kal - Gizli Mesajlaşma Uygulaması
+# Benle Kal
 
-## 🌟 Proje Hakkında
+Kapalı gruplar (sınıf, arkadaş grubu, ekip) için sade ve güvenli anonim mesajlaşma uygulaması.
 
-"Benle Kal", kullanıcıların birbirlerine anonim veya gizli mesajlar göndermesini sağlayan, web tabanlı basit bir mesajlaşma uygulamasıdır. Uygulama, hem yönetici paneli (kullanıcı yönetimi ve tüm mesajları görüntüleme) hem de kullanıcı paneli (mesaj gönderme ve gelen mesajları görüntüleme) içerir.
+## Özellikler
 
-### Amaç
-Bu projenin temel amacı, kullanıcıların güvenli bir şekilde gizli mesajlar paylaşmasına olanak tanımak ve bir yöneticinin bu mesajları ve kullanıcıları denetleyebileceği bir sistem sunmaktır.
+- **Gerçek Gizli Mesajlaşma:** Kullanıcılar yalnızca kendilerine gelen anonim mesajları ve kendi gönderdikleri mesajları görür. Başkalarına gönderilen mesajlar herkese açık listelenmez.
+- **Tek Ekran Kullanıcı Paneli:** Sol panelde Gelen Kutusu (okunmamış sayacıyla) ve canlı aranabilir kişi listesi; sağda seçili kişiye gizli mesaj yazma (karakter sayacı + `Ctrl+Enter`) ve ona gönderilen mesajlar.
+- **Tek Ekran Yönetici Paneli:** Özet sayaçlar, sekmeli Kullanıcılar / Mesajlar görünümü, modal üzerinden kullanıcı ekleme/düzenleme, otomatik giriş kodu üretme ve tek tıkla kopyalama, tek kutuda arama, kullanıcı ve mesaj silme, yönetici kodu değiştirme.
+- **Güvenlik & Sağlamlık:** PDO prepared statements (`utf8mb4`), CSRF koruması, oturum sabitleme koruması, giriş hız sınırlama (brute-force), PRG (Post-Redirect-Get) yönlendirme, Türkçe karakter uyumlu biçimlendirme ve Bootstrap bağımlılığı olmayan **Noir Minimal** arayüz.
 
-## 🚀 Gereksinimler
+## Gereksinimler
 
-Bu projeyi yerel makinenizde çalıştırmak için aşağıdaki yazılımlara ihtiyacınız vardır:
+- **PHP 8.0+** (`pdo_mysql`, `mbstring`)
+- **MySQL 5.7+ / MariaDB 10.3+**
+- Apache, Nginx veya yerel geliştirme için PHP dahili sunucusu (`php -S`)
 
-*   **PHP 7.4 veya üzeri**: Sunucu tarafı betik dili.
-*   **MySQL / MariaDB**: Veritabanı sistemi.
-*   **Web Sunucusu** (örn. Apache, Nginx): PHP dosyalarını çalıştırmak için.
-    *   **XAMPP** veya **WAMP** gibi paketler, PHP, MySQL ve Apache'yi tek bir pakette sunar ve hızlı kurulum için idealdir.
+## Kurulum
 
-## 🛠️ Kurulum
+1. Depoyu klonlayın ve web sunucunuzun kök dizinine yerleştirin.
+2. `database.sql` dosyasını MySQL/MariaDB veritabanınıza içe aktarın:
+   ```bash
+   mysql -u root -p < database.sql
+   ```
+3. Gerekirse `config.php` dosyasındaki veritabanı bilgilerini güncelleyin (veya `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS` ortam değişkenlerini tanımlayın).
+4. Varsayılan yönetici giriş kodu: `admin123` (ilk girişte üst bardaki **Yönetici Kodu** butonundan değiştirin).
 
-1.  **Projeyi İndirin/Klonlayın:**
-    `git clone https://github.com/fenokingtr/FenoBenleKal` veya ZIP olarak indirin.
-2.  **Dosyaları Yerleştirin:**
-    İndirdiğiniz dosyaları web sunucunuzun belge kök dizinine (örneğin, XAMPP için `htdocs` klasörüne) kopyalayın.
-3.  **Veritabanını Oluşturun:**
-    *   `config.php` dosyasında veritabanı bağlantı bilgilerini kendi ayarlarınıza göre güncelleyin.
-    *   `database.sql` dosyasını kullanarak bir MySQL/MariaDB veritabanı oluşturun ve içe aktarın. Bu dosya gerekli tabloları ve varsayılan bir yönetici kullanıcısını içerir.
-4.  **Uygulamayı Çalıştırın:**
-    Web tarayıcınızda `http://localhost/` (veya projenizi yerleştirdiğiniz dizine göre) adresine giderek uygulamayı başlatın.
+### Eski Veritabanından Yükseltme
 
-## ⚙️ Kullanılan Teknolojiler
+Daha önceki sürümden geçiş yapıyorsanız mevcut `messages` tablosuna yeni sütunları ekleyebilirsiniz:
 
-*   **PHP**: Sunucu tarafı programlama dili.
-    *   **PDO**: Veritabanı işlemleri için güvenli ve esnek bir arayüz sağlar.
-*   **MySQL / MariaDB**: İlişkisel veritabanı.
-*   **HTML5**: Sayfa yapısı.
-*   **CSS3**: Sayfa stilizasyonu.
-*   **Bootstrap 5.1.3**: Duyarlı ve modern kullanıcı arayüzü için CSS çerçevesi.
-*   **Mermaid.js (diyagramlar için)**: Geliştirme sürecinde kullanılan görselleştirme aracı (bu projede doğrudan kullanılmıyor, ancak diyagramlar oluşturmak için notlarda belirtilebilir).
+```sql
+ALTER TABLE messages
+  ADD COLUMN is_read TINYINT(1) NOT NULL DEFAULT 0 AFTER message,
+  ADD COLUMN deleted_by_sender TINYINT(1) NOT NULL DEFAULT 0 AFTER is_read,
+  ADD COLUMN deleted_by_receiver TINYINT(1) NOT NULL DEFAULT 0 AFTER deleted_by_sender;
+```
 
-## 📂 Dosya Yapısı ve Modüller
+## Dosya Yapısı
 
-*   `index.php`: Ana giriş sayfası.
-*   `config.php`: Veritabanı bağlantı ayarları.
-*   `logout.php`: Oturumu sonlandırma sayfası.
-*   `database.sql`: Veritabanı şeması ve başlangıç verileri.
-*   `admin/`: Yönetici paneli dosyaları
-    *   `index.php`: Yönetici ana paneli (kullanıcı ekleme, listeleme, mesajları görüntüleme).
-    *   `edit_user.php`: Kullanıcı bilgilerini düzenleme sayfası.
-*   `user/`: Normal kullanıcı paneli dosyaları
-    *   `index.php`: Kullanıcı ana paneli (kullanıcıları listeleme, gelen mesajları görüntüleme).
-    *   `message.php`: Belirli bir kullanıcıya mesaj gönderme ve ilgili mesajlaşma geçmişini görüntüleme sayfası.
+```text
+├── config.php              # PDO MySQL bağlantısı ve uygulama sabitleri
+├── database.sql            # utf8mb4 veritabanı şeması ve varsayılan yönetici
+├── index.php               # Giriş ekranı
+├── logout.php              # CSRF korumalı güvenli çıkış
+├── includes/
+│   ├── bootstrap.php       # Oturum, CSRF, flash mesajlar, rate-limit ve yardımcılar
+│   └── layout.php          # Ortak HTML başlık, toast ve alt bilgi şablonları
+├── assets/
+│   ├── css/app.css         # Noir Minimal tasarım sistemi
+│   └── js/app.js           # Canlı arama, karakter sayacı, modal ve kopyalama
+├── user/
+│   └── index.php           # Tek ekran kullanıcı paneli
+└── admin/
+    └── index.php           # Tek ekran sekmeli yönetici paneli
+```
 
-## 📝 Önemli Geliştirme Notları
+## Lisans
 
-### CSS Stilleri
-Proje genelinde aynı CSS stillerini kullanmak için, her PHP dosyasının `<head>` bölümünde `<style>` etiketleri arasına tüm stil kodları doğrudan dahil edilmiştir. **Bu, stil dosyalarının ayrı bir klasörde (örn. `css/style.css`) tutulmaması anlamına gelir.**
-
-**Bu yaklaşımın nedeni ve dikkat edilmesi gerekenler:**
-*   **Değişikliklerin Yansımaması Durumu:** Eğer CSS kodlarını harici bir dosyaya taşır ve bu dosyayı herhangi bir PHP sayfasında dahil etmeyi unutursanız veya yolunu yanlış belirtirseniz, o sayfadaki stil değişiklikleri yansımayacaktır.
-*   **Bakım Kolaylığı:** Şu anki haliyle, genel stil değişiklikleri her dosya içinde yapılmalıdır. Büyük projelerde bu durum zorluğa neden olabilir. Gelecekteki geliştirmeler için bu durum göz önünde bulundurulmalıdır.
-
-### Veritabanı ve Güvenlik
-*   Veritabanı bağlantısı `PDO` kullanılarak hazırlanmıştır. Bu, SQL enjeksiyonu gibi temel güvenlik açıklarına karşı koruma sağlar.
-*   Şifreler açık metin olarak saklanmaktadır (mevcut `database.sql` yapısına göre). Gerçek bir uygulamada şifreler mutlaka hash'lenerek saklanmalıdır (`password_hash()` fonksiyonu gibi).
-
-### Sayfalama (Pagination)
-*   Admin panelindeki kullanıcı ve mesaj listelerinde sayfalama özelliği eklenmiştir. Her sayfada 5 kayıt gösterilir.
-*   Sayfalama butonları (`İlk`, `Önceki`, `Sonraki`, `Son`) ve dinamik olarak gösterilen sayfa numaraları (mevcut sayfanın etrafında belirli bir aralıkta) bulunmaktadır.
-
-### Kod Yorumları
-*   Tüm PHP dosyalarına (admin/, user/ ve ana dizindeki) kapsamlı yorum satırları eklenmiştir. Bu yorumlar, kodun işlevselliğini, değişkenlerin ve önemli blokların ne işe yaradığını açıklar, böylece kodun okunabilirliği ve anlaşılırlığı artırılmıştır.
-
----
-
-## 📜 Lisans
-
-Bu proje MIT Lisansı altında lisanslanmıştır. Daha fazla bilgi için `LICENSE` dosyasına bakınız.
-
----
-
-Bu README dosyası, projenizin hızlıca anlaşılması, kurulması ve bakımı için önemli bilgiler içermektedir. İyi geliştirmeler!
+MIT Lisansı — ayrıntılar için `LICENSE` dosyasına bakın.
